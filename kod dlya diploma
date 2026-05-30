@@ -1,0 +1,631 @@
+# -*- coding: utf-8 -*-
+"""
+🔍 КЛАСТЕРИЗАЦИЯ ОТЗЫВОВ AMAZON
+================================================================================
+Цель: Автоматическое выявление основных тем и проблем в отзывах клиентов
+      с помощью методов машинного обучения.
+
+Датасет: (Amazon отзывы на товары)
+Методы: TF-IDF + KMeans, оптимальное K по силуэту, визуализация
+"""
+# ============================================================================
+# 1️⃣ ИМПОРТ БИБЛИОТЕК
+# ============================================================================
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import re
+import warnings
+
+warnings.filterwarnings('ignore')
+
+# Обработка текста
+import nltk
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
+from nltk.stem import WordNetLemmatizer
+
+# Машинное обучение
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import silhouette_score, davies_bouldin_score
+
+# Визуализация
+from wordcloud import WordCloud
+
+# ЗАГРУЗКА ВСЕХ НЕОБХОДИМЫХ РЕСУРСОВ NLTK
+print("📥 Загрузка ресурсов NLTK...")
+
+# Список необходимых ресурсов
+nltk_resources = [
+    'punkt',  # для токенизации
+    'punkt_tab',  # таблица для пунктуации (новая версия)
+    'stopwords',  # стоп-слова
+    'wordnet',  # для лемматизации
+    'omw-1.4'  # дополнительные данные для WordNet
+]
+
+# Загружаем каждый ресурс
+for resource in nltk_resources:
+    try:
+        nltk.data.find(f'tokenizers/{resource}' if resource == 'punkt' else f'corpora/{resource}')
+        print(f"  ✓ {resource} уже установлен")
+    except LookupError:
+        print(f"  ⬇ Загрузка {resource}...")
+        nltk.download(resource, quiet=True)
+        print(f"  ✓ {resource} загружен")
+
+print("✅ Все ресурсы NLTK загружены")
+print("=" * 80)
+
+# ============================================================================
+# 2️⃣ ЗАГРУЗКА И ПЕРВИЧНЫЙ АНАЛИЗ ДАННЫХ
+# ============================================================================
+
+print("\n📥 ЗАГРУЗКА ДАННЫХ")
+print("-" * 40)
+
+# Загрузка файла (убедитесь, что файл в той же папке)
+df = pd.read_csv('7817_1.csv')
+
+print(f"✅ Загружено {df.shape[0]} строк и {df.shape[1]} колонок")
+
+# Просмотр колонок
+print("\n📋 Доступные колонки в датасете:")
+for col in df.columns:
+    print(f"  • {col}")
+
+# ============================================================================
+# 3️⃣ ПОДГОТОВКА ДАННЫХ (ВЫБОР НУЖНЫХ КОЛОНОК)
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🛠️ ПОДГОТОВКА ДАННЫХ")
+print("=" * 80)
+
+# Анализируем структуру данных
+if 'reviews.text' in df.columns and 'reviews.rating' in df.columns:
+    # Объединяем заголовок и текст отзыва для более полного анализа
+    if 'reviews.title' in df.columns:
+        df['text'] = df['reviews.title'].fillna('').astype(str) + " " + df['reviews.text'].fillna('').astype(str)
+        print("✅ Объединены колонки: reviews.title + reviews.text")
+    else:
+        df['text'] = df['reviews.text'].fillna('').astype(str)
+
+    df['rating'] = df['reviews.rating']
+    df = df[['text', 'rating']].copy()
+    print(f"✅ Использованы колонки: text (отзыв), rating (рейтинг)")
+else:
+    # Если структура другая, ищем текстовые и числовые колонки
+    text_cols = [c for c in df.columns if 'text' in c.lower() or 'review' in c.lower()]
+    rating_cols = [c for c in df.columns if 'rating' in c.lower()]
+
+    if text_cols and rating_cols:
+        df['text'] = df[text_cols[0]].fillna('').astype(str)
+        df['rating'] = df[rating_cols[0]]
+        df = df[['text', 'rating']].copy()
+        print(f"✅ Использованы колонки: {text_cols[0]} → text, {rating_cols[0]} → rating")
+    else:
+        print("⚠️ Не удалось определить колонки! Использую первую текстовую и числовую...")
+        # Находим первую текстовую колонку
+        for col in df.columns:
+            if df[col].dtype == 'object':
+                text_col = col
+                break
+        # Находим первую числовую колонку
+        for col in df.columns:
+            if pd.api.types.is_numeric_dtype(df[col]):
+                rating_col = col
+                break
+        df['text'] = df[text_col].fillna('').astype(str)
+        df['rating'] = df[rating_col]
+        df = df[['text', 'rating']].copy()
+
+# Удаляем пустые отзывы
+df = df.dropna()
+df = df[df['text'].str.len() > 10]
+df = df.reset_index(drop=True)
+
+print(f"\n📊 После очистки: {len(df)} отзывов")
+print(f"📊 Диапазон рейтингов: {df['rating'].min()} - {df['rating'].max()}")
+print(f"📊 Средний рейтинг: {df['rating'].mean():.2f}")
+
+# ============================================================================
+# 4️⃣ ИССЛЕДОВАТЕЛЬСКИЙ АНАЛИЗ (EDA)
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("📊 ИССЛЕДОВАТЕЛЬСКИЙ АНАЛИЗ ДАННЫХ")
+print("=" * 80)
+
+# Распределение рейтингов
+print("\n📊 Распределение рейтингов:")
+rating_counts = df['rating'].value_counts().sort_index()
+for rating, count in rating_counts.items():
+    print(f"  • {rating} звезд: {count} отзывов ({count / len(df) * 100:.1f}%)")
+
+# Визуализация
+fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+# График 1: Распределение рейтингов
+axes[0, 0].hist(df['rating'], bins=5, color='skyblue', edgecolor='black', alpha=0.7)
+axes[0, 0].set_title('Распределение рейтингов', fontsize=12, fontweight='bold')
+axes[0, 0].set_xlabel('Рейтинг (звезды)')
+axes[0, 0].set_ylabel('Количество отзывов')
+
+# График 2: Длина отзывов (символы)
+df['text_length'] = df['text'].str.len()
+axes[0, 1].hist(df['text_length'], bins=50, color='lightcoral', edgecolor='black', alpha=0.7)
+axes[0, 1].set_title('Распределение длины отзывов', fontsize=12, fontweight='bold')
+axes[0, 1].set_xlabel('Длина отзыва (символы)')
+axes[0, 1].set_ylabel('Количество отзывов')
+
+# График 3: Количество слов
+df['word_count'] = df['text'].str.split().str.len()
+axes[1, 0].hist(df['word_count'], bins=50, color='lightgreen', edgecolor='black', alpha=0.7)
+axes[1, 0].set_title('Распределение количества слов', fontsize=12, fontweight='bold')
+axes[1, 0].set_xlabel('Количество слов')
+axes[1, 0].set_ylabel('Количество отзывов')
+
+# График 4: Рейтинг vs длина отзыва
+axes[1, 1].scatter(df['rating'], df['text_length'], alpha=0.3, c='purple', s=10)
+axes[1, 1].set_title('Рейтинг vs Длина отзыва', fontsize=12, fontweight='bold')
+axes[1, 1].set_xlabel('Рейтинг')
+axes[1, 1].set_ylabel('Длина отзыва (символы)')
+
+plt.tight_layout()
+plt.show()
+
+print(f"\n📏 Статистика по текстам:")
+print(f"  • Средняя длина: {df['text_length'].mean():.0f} символов")
+print(f"  • Среднее количество слов: {df['word_count'].mean():.1f}")
+print(f"  • Максимум слов: {df['word_count'].max()}")
+print(f"  • Минимум слов: {df['word_count'].min()}")
+
+# ============================================================================
+# 5️⃣ ПРЕДОБРАБОТКА ТЕКСТА
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🔄 ПРЕДОБРАБОТКА ТЕКСТА")
+print("=" * 80)
+
+# Стоп-слова (английские, т.к. отзывы на английском)
+stop_words = set(stopwords.words('english'))
+lemmatizer = WordNetLemmatizer()
+
+
+def clean_text(text):
+    """
+    Функция очистки и нормализации текста
+    """
+    if pd.isna(text):
+        return ""
+
+    # Приведение к нижнему регистру
+    text = str(text).lower()
+
+    # Удаление пунктуации и цифр
+    text = re.sub(r'[^a-zA-Z\s]', '', text)
+
+    # Удаление лишних пробелов
+    text = re.sub(r'\s+', ' ', text).strip()
+
+    return text
+
+
+def process_text(text):
+    """
+    Токенизация, удаление стоп-слов и лемматизация
+    """
+    if not text or len(text) < 3:
+        return ""
+
+    try:
+        # Токенизация
+        tokens = word_tokenize(text)
+
+        # Удаление стоп-слов и коротких слов
+        tokens = [token for token in tokens if token not in stop_words and len(token) > 2]
+
+        # Лемматизация (приведение к начальной форме)
+        tokens = [lemmatizer.lemmatize(token) for token in tokens]
+
+        return ' '.join(tokens)
+    except Exception as e:
+        print(f"Ошибка обработки текста: {e}")
+        return ""
+
+
+print("  • Очистка текста...")
+df['clean_text'] = df['text'].apply(clean_text)
+
+print("  • Токенизация, удаление стоп-слов, лемматизация...")
+# Используем прогресс-бар для длинной операции
+from tqdm import tqdm
+
+tqdm.pandas(desc="Обработка текстов")
+df['processed_text'] = df['clean_text'].progress_apply(process_text)
+
+# Удаляем пустые отзывы после обработки
+df = df[df['processed_text'].str.len() > 10].reset_index(drop=True)
+
+print(f"✅ После обработки осталось: {len(df)} отзывов")
+
+# Пример обработанного текста
+if len(df) > 0:
+    print("\n📝 Пример обработки текста:")
+    for i in range(min(3, len(df))):
+        print(f"\n  Оригинал: {df['text'].iloc[i][:120]}...")
+        print(f"  Обработан: {df['processed_text'].iloc[i][:120]}...")
+
+# ============================================================================
+# 6️⃣ ВЕКТОРИЗАЦИЯ ТЕКСТА (TF-IDF)
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🎯 ВЕКТОРИЗАЦИЯ ТЕКСТА (TF-IDF)")
+print("=" * 80)
+
+if len(df) < 10:
+    print("❌ Недостаточно данных для векторизации (минимум 10 отзывов)")
+    exit()
+
+# TF-IDF векторизация
+vectorizer = TfidfVectorizer(
+    max_features=1000,  # Ограничиваем количество признаков для скорости
+    min_df=2,  # Слово должно встречаться минимум в 2 отзывах
+    max_df=0.85,  # Слово не должно встречаться более чем в 85% отзывов
+    ngram_range=(1, 2),  # Учитываем отдельные слова и биграммы
+    sublinear_tf=True  # Логарифмическое масштабирование
+)
+
+print("  • Создание TF-IDF матрицы...")
+X_tfidf = vectorizer.fit_transform(df['processed_text'])
+
+print(f"✅ Матрица TF-IDF: {X_tfidf.shape}")
+print(f"  • Количество документов (отзывов): {X_tfidf.shape[0]}")
+print(f"  • Количество уникальных терминов: {X_tfidf.shape[1]}")
+
+# Получаем словарь терминов
+feature_names = vectorizer.get_feature_names_out()
+
+# Топ-30 самых важных слов
+word_scores = X_tfidf.sum(axis=0).A1
+top_indices = word_scores.argsort()[-30:][::-1]
+
+print("\n🔝 Топ-30 самых важных слов в корпусе:")
+for i, idx in enumerate(top_indices, 1):
+    print(f"  {i:2d}. {feature_names[idx]:<20s} (вес: {word_scores[idx]:.0f})")
+
+# ============================================================================
+# 7️⃣ ОПРЕДЕЛЕНИЕ ОПТИМАЛЬНОГО КОЛИЧЕСТВА КЛАСТЕРОВ
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🔍 ОПРЕДЕЛЕНИЕ ОПТИМАЛЬНОГО K")
+print("=" * 80)
+
+# Определяем максимальное количество кластеров (не больше количества документов)
+max_k = min(12, len(df) - 1)
+if max_k < 3:
+    max_k = 3
+
+k_range = range(2, max_k + 1)
+inertias = []
+silhouette_scores = []
+
+print(f"  • Тестирование K от 2 до {max_k}...")
+
+for k in k_range:
+    print(f"    Тест K={k}...", end=' ')
+
+    # KMeans кластеризация
+    kmeans = KMeans(n_clusters=k, random_state=42, n_init=10)
+    labels = kmeans.fit_predict(X_tfidf)
+
+    # Инерция (сумма квадратов расстояний до центров)
+    inertias.append(kmeans.inertia_)
+
+    # Силуэтный коэффициент (качество кластеризации)
+    try:
+        # Используем cosine метрику для разреженных матриц
+        sil_score = silhouette_score(X_tfidf, labels, metric='cosine')
+        silhouette_scores.append(sil_score)
+        print(f"инерция={kmeans.inertia_:.0f}, силуэт={sil_score:.3f}")
+    except Exception as e:
+        silhouette_scores.append(0)
+        print(f"инерция={kmeans.inertia_:.0f}, силуэт=ошибка")
+
+# Визуализация выбора K
+if len(inertias) > 0:
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    # График инерции (метод локтя)
+    axes[0].plot(list(k_range), inertias, 'bo-', linewidth=2, markersize=8)
+    axes[0].set_xlabel('Количество кластеров (K)', fontsize=12)
+    axes[0].set_ylabel('Инерция', fontsize=12)
+    axes[0].set_title('Метод локтя для выбора K', fontsize=14, fontweight='bold')
+    axes[0].grid(True, alpha=0.3)
+
+    # График силуэтного коэффициента
+    if any(s > 0 for s in silhouette_scores):
+        axes[1].plot(list(k_range), silhouette_scores, 'ro-', linewidth=2, markersize=8)
+        axes[1].set_xlabel('Количество кластеров (K)', fontsize=12)
+        axes[1].set_ylabel('Silhouette Score', fontsize=12)
+        axes[1].set_title('Силуэтный коэффициент', fontsize=14, fontweight='bold')
+        axes[1].grid(True, alpha=0.3)
+
+        # Отмечаем оптимальное K
+        if len(silhouette_scores) > 0:
+            optimal_k = k_range[np.argmax(silhouette_scores)]
+            axes[1].axvline(x=optimal_k, color='green', linestyle='--', linewidth=2,
+                            label=f'Оптимальное K = {optimal_k}')
+            axes[1].legend()
+    else:
+        # Если силуэт не рассчитан, используем метод локтя
+        # Находим точку излома (elbow)
+        if len(inertias) > 2:
+            diffs = np.diff(inertias)
+            optimal_k = k_range[np.argmax(diffs[:min(5, len(diffs))]) + 1]
+        else:
+            optimal_k = min(5, len(k_range))
+
+    plt.tight_layout()
+    plt.show()
+
+    print(f"\n✨ Оптимальное количество кластеров: {optimal_k}")
+    if any(s > 0 for s in silhouette_scores):
+        print(f"📊 Максимальный силуэтный коэффициент: {max(silhouette_scores):.4f}")
+else:
+    optimal_k = min(5, len(df) - 1)
+    print(f"\n✨ Используем K = {optimal_k}")
+
+# ============================================================================
+# 8️⃣ ФИНАЛЬНАЯ КЛАСТЕРИЗАЦИЯ
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🎯 ФИНАЛЬНАЯ КЛАСТЕРИЗАЦИЯ")
+print("=" * 80)
+
+# Кластеризация с оптимальным K
+final_kmeans = KMeans(n_clusters=optimal_k, random_state=42, n_init=10)
+df['cluster'] = final_kmeans.fit_predict(X_tfidf)
+
+# Статистика кластеров
+print(f"\n📊 Распределение по {optimal_k} кластерам:")
+
+cluster_stats = []
+for cluster_id in range(optimal_k):
+    cluster_size = (df['cluster'] == cluster_id).sum()
+    cluster_avg_rating = df[df['cluster'] == cluster_id]['rating'].mean()
+    cluster_pct = cluster_size / len(df) * 100
+
+    cluster_stats.append({
+        'cluster': cluster_id,
+        'size': cluster_size,
+        'percentage': cluster_pct,
+        'avg_rating': cluster_avg_rating
+    })
+
+    # Определяем тип кластера
+    if cluster_avg_rating >= 4.0:
+        sentiment = "😊 ПОЛОЖИТЕЛЬНЫЙ"
+        icon = "✅"
+    elif cluster_avg_rating <= 2.5:
+        sentiment = "⚠️ ПРОБЛЕМНЫЙ"
+        icon = "🚨"
+    else:
+        sentiment = "😐 НЕЙТРАЛЬНЫЙ"
+        icon = "➖"
+
+    print(f"\n  {icon} Кластер {cluster_id}:")
+    print(f"    • Размер: {cluster_size} отзывов ({cluster_pct:.1f}%)")
+    print(f"    • Средний рейтинг: {cluster_avg_rating:.2f}")
+    print(f"    • Тип: {sentiment}")
+
+# Дополнительные метрики качества
+if len(df) > 1:
+    try:
+        sil_score = silhouette_score(X_tfidf, df['cluster'], metric='cosine')
+        db_score = davies_bouldin_score(X_tfidf.toarray(), df['cluster'])
+
+        print(f"\n📈 МЕТРИКИ КАЧЕСТВА КЛАСТЕРИЗАЦИИ:")
+        print(f"  • Silhouette Score: {sil_score:.4f} (чем ближе к 1, тем лучше)")
+        print(f"  • Davies-Bouldin Score: {db_score:.4f} (чем меньше, тем лучше)")
+    except Exception as e:
+        print(f"\n⚠️ Не удалось рассчитать метрики: {e}")
+
+# ============================================================================
+# 9️⃣ ИНТЕРПРЕТАЦИЯ КЛАСТЕРОВ (КЛЮЧЕВЫЕ СЛОВА)
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🔑 ИНТЕРПРЕТАЦИЯ КЛАСТЕРОВ")
+print("=" * 80)
+
+
+def get_top_words_per_cluster(vectorizer, kmeans_model, n_words=12):
+    """
+    Получение топ-N ключевых слов для каждого кластера
+    """
+    feature_names = vectorizer.get_feature_names_out()
+    top_words = {}
+
+    for cluster_id in range(kmeans_model.n_clusters):
+        # Центр кластера содержит веса для каждого слова
+        center = kmeans_model.cluster_centers_[cluster_id]
+        # Сортируем слова по убыванию веса
+        top_indices = center.argsort()[-n_words:][::-1]
+        top_words[cluster_id] = [feature_names[i] for i in top_indices if center[i] > 0]
+
+    return top_words
+
+
+# Получаем ключевые слова для каждого кластера
+top_words_per_cluster = get_top_words_per_cluster(vectorizer, final_kmeans, n_words=12)
+
+# Присваиваем названия кластерам
+cluster_names = {}
+
+for cluster_id in range(optimal_k):
+    keywords = top_words_per_cluster.get(cluster_id, ['unknown'])[:5]
+    avg_rating = df[df['cluster'] == cluster_id]['rating'].mean()
+
+    # Генерируем осмысленное название
+    if avg_rating >= 4.0:
+        name = f"✅ Положительные: {', '.join(keywords[:3])}"
+    elif avg_rating <= 2.5:
+        name = f"⚠️ Проблемные: {', '.join(keywords[:3])}"
+    else:
+        name = f"➖ Нейтральные: {', '.join(keywords[:3])}"
+
+    cluster_names[cluster_id] = name
+
+    print(f"\n{'=' * 70}")
+    print(f"📌 КЛАСТЕР {cluster_id}")
+    print(f"{'=' * 70}")
+
+    cluster_df = df[df['cluster'] == cluster_id]
+    avg_rating = cluster_df['rating'].mean()
+
+    if avg_rating >= 4.0:
+        print(f"😊 ТИП: ПОЛОЖИТЕЛЬНЫЙ (средний рейтинг: {avg_rating:.2f})")
+    elif avg_rating <= 2.5:
+        print(f"⚠️ ТИП: ПРОБЛЕМНЫЙ (средний рейтинг: {avg_rating:.2f})")
+    else:
+        print(f"😐 ТИП: НЕЙТРАЛЬНЫЙ (средний рейтинг: {avg_rating:.2f})")
+
+    print(f"\n🔑 КЛЮЧЕВЫЕ СЛОВА:")
+    for i, word in enumerate(top_words_per_cluster.get(cluster_id, ['нет данных'])[:12], 1):
+        print(f"   {i:2d}. {word}")
+
+    print(f"\n📝 ПРИМЕРЫ ОТЗЫВОВ:")
+    for i, text in enumerate(cluster_df['text'].head(3), 1):
+        clean_example = text.replace('\n', ' ').replace('\r', ' ').strip()
+        print(f"   {i}. {clean_example[:180]}...")
+
+df['cluster_name'] = df['cluster'].map(cluster_names)
+
+# ============================================================================
+# 🔟 АНАЛИЗ ПРОБЛЕМНЫХ КЛАСТЕРОВ
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🚨 АНАЛИЗ ПРОБЛЕМНЫХ КЛАСТЕРОВ")
+print("=" * 80)
+
+# Определяем проблемные кластеры
+problem_clusters = []
+for cluster_id in range(optimal_k):
+    avg_rating = df[df['cluster'] == cluster_id]['rating'].mean()
+    if avg_rating <= 2.5:
+        problem_clusters.append(cluster_id)
+
+if problem_clusters:
+    print(f"\n⚠️ Выявлено {len(problem_clusters)} проблемных кластеров:")
+
+    for cluster_id in problem_clusters:
+        print(f"\n{'=' * 60}")
+        print(f"🔴 ПРОБЛЕМНЫЙ КЛАСТЕР {cluster_id}")
+        print(f"{'=' * 60}")
+
+        cluster_df = df[df['cluster'] == cluster_id]
+        avg_rating = cluster_df['rating'].mean()
+        print(f"  • Средний рейтинг: {avg_rating:.2f}")
+        print(f"  • Количество отзывов: {len(cluster_df)}")
+
+        # Ключевые слова проблем
+        keywords = top_words_per_cluster.get(cluster_id, [])
+        if keywords:
+            print(f"\n  🔑 Ключевые слова:")
+            for word in keywords[:8]:
+                print(f"    - {word}")
+
+        # Примеры проблемных отзывов
+        print(f"\n  📝 Примеры проблемных отзывов:")
+        for i, text in enumerate(cluster_df['text'].head(5), 1):
+            clean_example = text.replace('\n', ' ').replace('\r', ' ').strip()
+            print(f"    {i}. {clean_example[:200]}...")
+
+        print(f"\n  💡 РЕКОМЕНДАЦИЯ: Проанализировать и устранить проблемы")
+else:
+    print("\n✅ Проблемных кластеров не выявлено")
+
+# ============================================================================
+# 1️⃣1️⃣ ВИЗУАЛИЗАЦИЯ КЛАСТЕРОВ
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("🎨 ВИЗУАЛИЗАЦИЯ КЛАСТЕРОВ")
+print("=" * 80)
+
+# PCA визуализация
+if X_tfidf.shape[0] > 2:
+    print("  • Уменьшение размерности (PCA)...")
+    pca = PCA(n_components=2, random_state=42)
+    X_pca = pca.fit_transform(X_tfidf.toarray())
+
+    plt.figure(figsize=(12, 8))
+    scatter = plt.scatter(X_pca[:, 0], X_pca[:, 1],
+                          c=df['cluster'], cmap='tab10', alpha=0.6, s=20)
+    plt.colorbar(scatter, label='Кластер')
+    plt.title('Визуализация кластеров отзывов Amazon (PCA)', fontsize=14, fontweight='bold')
+    plt.xlabel('PCA Component 1')
+    plt.ylabel('PCA Component 2')
+    plt.tight_layout()
+    plt.show()
+else:
+    print("  • Недостаточно данных для PCA визуализации")
+
+# ============================================================================
+# 1️⃣2️⃣ СОХРАНЕНИЕ РЕЗУЛЬТАТОВ
+# ============================================================================
+
+print("\n" + "=" * 80)
+print("💾 СОХРАНЕНИЕ РЕЗУЛЬТАТОВ")
+print("=" * 80)
+
+# Создаем папку для результатов
+import os
+
+output_dir = "clustering_results_amazon"
+os.makedirs(output_dir, exist_ok=True)
+
+# Сохраняем результаты
+output_file = f"{output_dir}/amazon_reviews_clustered.csv"
+df[['text', 'rating', 'processed_text', 'cluster', 'cluster_name']].to_csv(output_file, index=False, encoding='utf-8')
+print(f"✅ Сохранен файл: {output_file}")
+
+# Сохраняем статистику
+stats_df = pd.DataFrame(cluster_stats)
+stats_df['cluster_name'] = stats_df['cluster'].map(cluster_names)
+stats_df.to_csv(f"{output_dir}/cluster_statistics.csv", index=False, encoding='utf-8')
+print(f"✅ Сохранена статистика: {output_dir}/cluster_statistics.csv")
+
+# Сохраняем ключевые слова
+keywords_data = []
+for cluster_id, words in top_words_per_cluster.items():
+    keywords_data.append({
+        'cluster': cluster_id,
+        'cluster_name': cluster_names.get(cluster_id, f'Cluster {cluster_id}'),
+        'top_keywords': ', '.join(words[:15])
+    })
+keywords_df = pd.DataFrame(keywords_data)
+keywords_df.to_csv(f"{output_dir}/cluster_keywords.csv", index=False, encoding='utf-8')
+print(f"✅ Сохранены ключевые слова: {output_dir}/cluster_keywords.csv")
+
+# Финальный отчет
+print(f"\n📊 ФИНАЛЬНАЯ СТАТИСТИКА:")
+print(f"  • Всего отзывов: {len(df)}")
+print(f"  • Средний рейтинг: {df['rating'].mean():.2f}")
+print(f"  • Количество кластеров: {optimal_k}")
+
+print("\n" + "=" * 80)
+print("✅ АНАЛИЗ ЗАВЕРШЕН УСПЕШНО!")
+print(f"📁 Результаты в папке: {output_dir}/")
+print("=" * 80)
